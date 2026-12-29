@@ -61,7 +61,11 @@ tauri-plugin-process = "2"
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
 # oneshot channel bridging WebviewWindow::eval_with_callback's fire-once
 # callback into an awaitable value — see browser.rs's eval_and_await.
-tokio = { version = "1", features = ["sync"] }
+# "time" for the backoff between the Agent Core's API retries (agent.rs's
+# send_message) and phone_bridge.rs's poll loop — both already relied on
+# it arriving through another crate's feature unification, which is not
+# something to leave to chance in a release build.
+tokio = { version = "1", features = ["sync", "time"] }
 futures-util = "0.3.34"
 base64 = "0.23.1"
 # Decodes ElevenLabs' MP3 reply into PCM so audio_level.rs can compute a

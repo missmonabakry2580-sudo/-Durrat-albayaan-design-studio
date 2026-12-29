@@ -116,6 +116,15 @@ action. The `send_agent_message` command in `commands.rs` wraps this with
 the two things that must never be skipped: a kill-switch check before
 calling out, and an audit-log entry after, on both success and failure.
 
+The call itself is retried up to `MAX_API_ATTEMPTS` times with a short
+backoff (`agent.rs`), and carries connect/request timeouts, because a
+momentary network blip on Mona's laptop used to fail her whole turn with
+an error — twice in twenty minutes on 2026-12-29, reported automatically
+as issues #3 and #4. Only transport failures and 408/429/5xx are retried;
+a real error (bad key, rejected request) returns immediately so she sees
+it without waiting. No tool runs until `send_message` returns, so a
+retried request can never duplicate a side effect.
+
 Amin keeps a session-scoped conversation memory (`agent::Conversation`, a
 capped in-memory list of turns — see `MAX_HISTORY_MESSAGES` in `agent.rs`)
 so short exchanges hold context; it resets on app restart or the "New

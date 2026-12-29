@@ -550,20 +550,110 @@ pub fn memory_prompt_block(facts: &[crate::memory::MemoryFact]) -> String {
     )
 }
 
+/// How many times the Agent Core's API call is attempted in total before
+/// Mona's turn is failed. FIXED 2026-12-29 (amin-auto-report issues #3 and
+/// #4, both `agent_api`, 20 minutes apart on the same evening: "couldn't
+/// reach the Anthropic API: error sending request for url"): this call had
+/// no retry at all, so a single momentary network blip on Mona's laptop —
+/// wifi hiccup, DNS stall, a TLS handshake that didn't complete — killed
+/// the whole turn and showed her an error for something that would have
+/// worked a second later. error_report.rs's own contract already assumed
+/// this existed ("an API call that failed after every retry"); it didn't.
+/// Three attempts, not more: past that it's a real outage, and Mona is
+/// sitting there waiting for a reply, so failing fast beats stalling.
+const MAX_API_ATTEMPTS: u32 = 3;
+
+/// Backoff before attempt 2 and attempt 3 respectively. Short on purpose:
+/// this is a live conversational turn, not a background job — the point is
+/// to ride out a blip without her noticing, not to wait out an outage.
+const API_RETRY_BACKOFF_MS: [u64; 2] = [700, 2_000];
+
+/// Caps on the request itself, so a stuck connection can't hang Mona's
+/// turn forever (reqwest::Client::new() has no timeout whatsoever, the
+/// same trap already fixed in the diacritization call below). Generous
+/// enough for a full MAX_TOKENS reply with tool use.
+const API_CONNECT_TIMEOUT_SECS: u64 = 10;
+const API_TIMEOUT_SECS: u64 = 90;
+
+/// Whether an HTTP status from the Anthropic API is worth another attempt:
+/// server-side and rate-limit failures are transient, every other 4xx
+/// (bad key, malformed request, model not found) will fail identically no
+/// matter how many times it's sent, so retrying one just delays the error
+/// Mona needs to see.
+pub fn status_is_retryable(status: u16) -> bool {
+    status == 408 || status == 429 || (500..600).contains(&status)
+}
+
+/// One attempt's outcome: `Retryable` is worth sending again, `Fatal` is
+/// not (see `status_is_retryable`).
+enum AttemptFailure {
+    Retryable(String),
+    Fatal(String),
+}
+
+async fn attempt_send(
+    client: &reqwest::Client,
+    api_key: &str,
+    body: &AnthropicRequest<'_>,
+) -> Result<AnthropicResponse, AttemptFailure> {
+    let response = client
+        .post(ANTHROPIC_API_URL)
+        .header("x-api-key", api_key)
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .header("content-type", "application/json")
+        .json(body)
+        .send()
+        .await
+        // A send() failure means the request never completed — connection
+        // refused, timed out, DNS, TLS. Always worth one more try.
+        .map_err(|e| AttemptFailure::Retryable(format!("couldn't reach the Anthropic API: {e}")))?;
+
+    let status = response.status();
+    let raw = response.text().await.map_err(|e| {
+        AttemptFailure::Retryable(format!("couldn't read the Anthropic API response: {e}"))
+    })?;
+
+    if !status.is_success() {
+        let message = serde_json::from_str::<AnthropicErrorBody>(&raw)
+            .map(|b| b.error.message)
+            .unwrap_or(raw);
+        let text = format!("Anthropic API error ({status}): {message}");
+        return Err(if status_is_retryable(status.as_u16()) {
+            AttemptFailure::Retryable(text)
+        } else {
+            AttemptFailure::Fatal(text)
+        });
+    }
+
+    // A reply that parsed as HTTP 200 but not as the expected shape is a
+    // contract mismatch, not a blip — sending it again changes nothing.
+    serde_json::from_str(&raw).map_err(|e| {
+        AttemptFailure::Fatal(format!("couldn't parse the Anthropic API response: {e}"))
+    })
+}
+
 /// Send the given history (the new turn must already be the last element)
 /// to Claude, with the given tool definitions, and return the raw parsed
 /// response — including any tool_use block — for the caller to act on.
-/// Does not itself mutate any stored conversation or execute any tool;
-/// `commands::send_agent_message` owns both. `memory_block` is
-/// `memory_prompt_block`'s output, already rendered by the caller (this
-/// function doesn't touch the database itself).
+/// Retries a transient failure up to `MAX_API_ATTEMPTS` times (see above);
+/// a genuine error — bad key, rejected request — is returned on the first
+/// attempt without delay. Does not itself mutate any stored conversation
+/// or execute any tool; `commands::send_agent_message` owns both, and no
+/// tool runs until this returns, so a retried request can never duplicate
+/// a side effect. `memory_block` is `memory_prompt_block`'s output,
+/// already rendered by the caller (this function doesn't touch the
+/// database itself).
 pub async fn send_message(
     api_key: &str,
     history: &[ChatMessage],
     tools: &[serde_json::Value],
     memory_block: &str,
 ) -> Result<AnthropicResponse, String> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(API_CONNECT_TIMEOUT_SECS))
+        .timeout(std::time::Duration::from_secs(API_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| format!("couldn't build the HTTP client: {e}"))?;
     let system = format!("{SYSTEM_PROMPT}{memory_block}");
 
     let body = AnthropicRequest {
@@ -574,30 +664,30 @@ pub async fn send_message(
         tools,
     };
 
-    let response = client
-        .post(ANTHROPIC_API_URL)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .header("content-type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("couldn't reach the Anthropic API: {e}"))?;
-
-    let status = response.status();
-    let raw = response
-        .text()
-        .await
-        .map_err(|e| format!("couldn't read the Anthropic API response: {e}"))?;
-
-    if !status.is_success() {
-        let message = serde_json::from_str::<AnthropicErrorBody>(&raw)
-            .map(|b| b.error.message)
-            .unwrap_or(raw);
-        return Err(format!("Anthropic API error ({status}): {message}"));
+    let mut last_error = String::new();
+    for attempt in 1..=MAX_API_ATTEMPTS {
+        match attempt_send(&client, api_key, &body).await {
+            Ok(parsed) => return Ok(parsed),
+            Err(AttemptFailure::Fatal(e)) => return Err(e),
+            Err(AttemptFailure::Retryable(e)) => {
+                last_error = e;
+                if attempt < MAX_API_ATTEMPTS {
+                    let backoff = API_RETRY_BACKOFF_MS[(attempt - 1) as usize];
+                    eprintln!(
+                        "[agent] attempt {attempt}/{MAX_API_ATTEMPTS} failed ({last_error}); \
+                         retrying in {backoff}ms"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                }
+            }
+        }
     }
 
-    serde_json::from_str(&raw).map_err(|e| format!("couldn't parse the Anthropic API response: {e}"))
+    // Only now is this a real failure worth reporting (error_report.rs
+    // files the issue from commands.rs's caller on this Err).
+    Err(format!(
+        "{last_error} (فشلت بعد {MAX_API_ATTEMPTS} محاولات)"
+    ))
 }
 
 /// Fast, cheap model for a mechanical rewrite task — no reasoning needed,
@@ -819,6 +909,33 @@ mod tests {
     #[test]
     fn no_facts_produces_no_memory_block() {
         assert_eq!(memory_prompt_block(&[]), "");
+    }
+
+    #[test]
+    fn retries_only_transient_api_statuses() {
+        // Worth another attempt: the request itself was fine.
+        assert!(status_is_retryable(429));
+        assert!(status_is_retryable(500));
+        assert!(status_is_retryable(502));
+        assert!(status_is_retryable(503));
+        assert!(status_is_retryable(529));
+        assert!(status_is_retryable(408));
+        // Never worth another attempt: retrying just delays the error Mona
+        // has to see (a bad key stays bad).
+        assert!(!status_is_retryable(400));
+        assert!(!status_is_retryable(401));
+        assert!(!status_is_retryable(403));
+        assert!(!status_is_retryable(404));
+        assert!(!status_is_retryable(413));
+        assert!(!status_is_retryable(200));
+    }
+
+    #[test]
+    fn every_retry_has_a_backoff_to_use() {
+        // The loop indexes API_RETRY_BACKOFF_MS once per retry, i.e. for
+        // every attempt except the last — a mismatch here would panic on a
+        // network failure, the exact moment it must not.
+        assert_eq!(API_RETRY_BACKOFF_MS.len(), (MAX_API_ATTEMPTS - 1) as usize);
     }
 
     #[test]
