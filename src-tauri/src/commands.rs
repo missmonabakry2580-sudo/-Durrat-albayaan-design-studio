@@ -1854,7 +1854,7 @@ pub fn set_follow_up_status(id: String, status: String, db: State<Db>) -> Result
 /// **وتعذُّرُ القراءة يُقال ولا يُسقط الموجز:** جزءٌ محليٌّ صحيح أنفع من
 /// شاشةٍ فارغة، والسبب يُحمل في `school_error` فتقرأه منى بدل أن تخمّن.
 #[tauri::command]
-pub async fn generate_delta_brief(db: State<Db>) -> Result<DeltaBrief, String> {
+pub async fn generate_delta_brief(db: State<'_, Db>) -> Result<DeltaBrief, String> {
     // القفل يُفتح قبل الشبكة — والإعداد يُقرأ فيه.
     let (mut delta, cfg) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
